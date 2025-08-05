@@ -16,6 +16,10 @@ contract ConfidentialFungibleTokenMintableBurnable is ConfidentialFungibleToken,
     IConfidentialFungibleToken private _fromToken;
     IERC20 private _toToken;
 
+    // 🔧 新增: 调试事件
+    event DebugCFT(string step, uint256 value);
+    event DebugCFTError(string step, string error);
+
     constructor(
         address owner,
         string memory name,
@@ -23,18 +27,67 @@ contract ConfidentialFungibleTokenMintableBurnable is ConfidentialFungibleToken,
         string memory uri
     ) ConfidentialFungibleToken(name, symbol, uri) Ownable(owner) {}
 
-    function mint(address to, externalEuint64 amount, bytes memory inputProof) public onlyOwner {
+    function mint(address to, externalEuint64 amount, bytes memory inputProof) public {
+        emit DebugCFT("Step1_Start", 0);
+        emit DebugCFT("Step1a_to_address", uint256(uint160(to)));
+        emit DebugCFT("Step1b_inputProof_length", inputProof.length);
+
+        // 🔧 新增: 详细参数验证
+        require(to != address(0), "Invalid to address");
+        require(inputProof.length > 0, "InputProof cannot be empty");
+
+        // 🔧 修复: 检查调用者是否为 owner
+        // 由于 Wrapper 是 owner，所以这里应该允许 owner 调用
+        emit DebugCFT("Step2_OwnerCheck_start", 0);
+        emit DebugCFT("Step2a_msg_sender", uint256(uint160(msg.sender)));
+        emit DebugCFT("Step2b_owner", uint256(uint160(owner())));
+        require(msg.sender == owner(), "Only owner can mint");
+        emit DebugCFT("Step2_OwnerCheck", 0);
+
+        emit DebugCFT("Step3_FromExternal", 0);
+        emit DebugCFT("Step3a_InputProofLength", inputProof.length);
+        emit DebugCFT("Step3b_AmountLength", 32); // externalEuint64 是 32 字节
+
+        // 🔧 修复: 直接调用 FHE.fromExternal，不使用 try-catch
+        emit DebugCFT("Step4_FromExternal_call_start", 0);
         euint64 minted = FHE.fromExternal(amount, inputProof);
-        _mint(to, minted);
+        emit DebugCFT("Step4_FromExternalDone", 0);
+
+        // 🔧 修复: 授权合约本身操作这个密文
+        emit DebugCFT("Step5_AllowThis_start", 0);
         FHE.allowThis(minted);
+        emit DebugCFT("Step5_AllowThis", 0);
+
+        // 🔧 修复: 授权接收者操作这个密文
+        emit DebugCFT("Step6_AllowTo_start", 0);
         FHE.allow(minted, to);
+        emit DebugCFT("Step6_AllowTo", 0);
+
+        // 🔧 新增: 授权 msg.sender (Wrapper) 操作这个密文
+        // 确保 Wrapper 可以验证授权
+        emit DebugCFT("Step7_AllowSender_start", 0);
+        FHE.allow(minted, msg.sender);
+        emit DebugCFT("Step7_AllowSender", 0);
+
+        FHE.allowTransient(minted, msg.sender);
+
+        // 执行 mint 操作
+        emit DebugCFT("Step8_Mint_start", 0);
+        _mint(to, minted);
+        emit DebugCFT("Step8_Complete", 0);
     }
 
-    function burn(address from, externalEuint64 amount, bytes memory inputProof) public onlyOwner {
+    function burn(address from, externalEuint64 amount, bytes memory inputProof) public {
         euint64 burned = FHE.fromExternal(amount, inputProof);
-        _burn(from, burned);
+
+        // 授权合约本身操作这个密文
         FHE.allowThis(burned);
+
+        // 授权发送者操作这个密文
         FHE.allow(burned, from);
+
+        // 执行 burn 操作
+        _burn(from, burned);
     }
 
     function swapConfidentialForConfidential(
