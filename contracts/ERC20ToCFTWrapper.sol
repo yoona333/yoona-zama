@@ -35,6 +35,12 @@ contract ERC20ToCFTWrapper is SepoliaConfig {
         externalEuint64 cftAmount, //wrapper 对 加密的amount 的授权数量
         bytes calldata proof // wrapper 对 加密的amount 的授权证明
     ) external {
+        emit DebugWrapper("Step1_Start", 0);
+        emit DebugWrapper("Step1a_from", uint256(uint160(from)));
+        emit DebugWrapper("Step1b_to", uint256(uint160(to)));
+        emit DebugWrapper("Step1c_amount", amount);
+        emit DebugWrapper("Step1d_proof_length", proof.length);
+
         // 参数验证
         require(amount > 0, "Amount must be greater than 0");
         require(from != address(0), "Invalid from address");
@@ -43,17 +49,26 @@ contract ERC20ToCFTWrapper is SepoliaConfig {
         require(underlying.balanceOf(from) >= amount, "Insufficient balance");
         require(underlying.allowance(from, address(this)) >= amount, "Insufficient allowance");
 
+        emit DebugWrapper("Step2_Validation", 0);
+
         // 转移 ERC20 代币到 Wrapper
         underlying.safeTransferFrom(from, address(this), amount);
+        emit DebugWrapper("Step3_Transfer", 0);
 
         // 铸造 CFT 代币，使用传入的加密数量
+        emit DebugWrapper("Step4_Mint_start", 0);
+        emit DebugWrapper("Step4a_cftToken_address", uint256(uint160(address(cftToken))));
+        emit DebugWrapper("Step4b_to_address", uint256(uint160(to)));
+        emit DebugWrapper("Step4c_proof_length", proof.length);
+
         try cftToken.mint(to, cftAmount, proof) {
             // 铸造成功
+            emit DebugWrapper("Step5_Mint_success", 0);
         } catch Error(string memory reason) {
             emit DebugWrapperError("Step6_MintFailed", reason);
             revert(string(abi.encodePacked("Mint failed: ", reason)));
-        } catch {
-            emit DebugWrapperError("Step6_MintFailed", "Unknown error");
+        } catch (bytes memory lowLevelData) {
+            emit DebugWrapperError("Step6_MintFailed", "Unknown error with low level data");
             revert("Mint failed with unknown error");
         }
 

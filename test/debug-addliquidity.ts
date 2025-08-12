@@ -122,8 +122,8 @@ describe("🎯 隐私AMM - 添加流动性测试", function () {
     contracts = await deployFixture();
   });
 
-  it("🎯 测试添加流动性", async function () {
-    console.log("🎯 开始测试添加流动性");
+  it("🎯 测试完整流程：Swap + 添加流动性", async function () {
+    console.log("🎯 开始测试完整流程：Swap + 添加流动性");
     
     // 🔧 初始化FHEVM
     console.log("🔧 初始化FHEVM环境...");
@@ -144,7 +144,7 @@ describe("🎯 隐私AMM - 添加流动性测试", function () {
     // 转移CFT代币所有权给Wrapper
     await contracts.tokenA.connect(signers.deployer).transferOwnership(await contracts.wrapperA.getAddress());
     const lpTokenOperatorExpiry = Math.floor(Date.now() / 1000) + 3600;
-    await contracts.tokenB.connect(signers.deployer).setOperator(await contracts.wrapperB.getAddress(), lpTokenOperatorExpiry);
+    await contracts.tokenB.connect(signers.deployer)["setOperator(address,uint256)"](await contracts.wrapperB.getAddress(), lpTokenOperatorExpiry);
     console.log("✅ CFT代币权限设置完成");
 
     // 设置Router为LP Token的owner（包含所有权限）

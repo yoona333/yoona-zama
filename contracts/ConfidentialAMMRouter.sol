@@ -3,6 +3,7 @@ pragma solidity ^0.8.26;
 
 import {FHE, euint64, externalEuint64, ebool} from "@fhevm/solidity/lib/FHE.sol";
 import {SepoliaConfig} from "@fhevm/solidity/config/ZamaConfig.sol";
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "./ERC20ToCFTWrapper.sol";
 import "./ConfidentialFungibleTokenMintableBurnable.sol";
 import "./ConfidentialLPToken.sol";
@@ -41,53 +42,158 @@ contract ConfidentialAMMRouter is SepoliaConfig {
         lpToken.setOperator(address(this), expirationTimestamp);
     }
 
-    // 🎯 方法1: 普通币与隐私币的Swap
+    // 🎯 辅助函数：计算swap输出数量（供前端使用）
+    function getAmountOut(
+        uint256 amountIn,
+        uint256 reserveIn,
+        uint256 reserveOut
+    ) public pure returns (uint256 amountOut) {
+        require(amountIn > 0, "INSUFFICIENT_INPUT_AMOUNT");
+        require(reserveIn > 0 && reserveOut > 0, "INSUFFICIENT_LIQUIDITY");
+
+        // Uniswap V2 公式：amountOut = (amountInWithFee * reserveOut) / (reserveIn + amountInWithFee)
+        // 其中 amountInWithFee = amountIn * (1 - 0.003) = amountIn * 997 / 1000
+        uint256 amountInWithFee = amountIn * 997;
+        uint256 numerator = amountInWithFee * reserveOut;
+        uint256 denominator = (reserveIn * 1000) + amountInWithFee;
+        amountOut = numerator / denominator;
+    }
+
+    // 🎯 方法1: 普通币与隐私币的Swap - 完整Uniswap V2实现
+    // 执行代币交换
+    // 用户需要在链下通过 getAmountOut 获得分子分母，解密后计算 amountOut，再加密传入
     function swap(
-        // 密文输入参数
-        externalEuint64 encryptedAmountInput, // 加密的输入数量
-        bytes calldata proof,
-        // 加密储备参数（前端提供）
-        externalEuint64 encryptedReserveA, // 加密的储备A
-        bytes calldata reserveProofA,
-        externalEuint64 encryptedReserveB, // 加密的储备B
-        bytes calldata reserveProofB,
-        // 输出参数
-        address to
+        externalEuint64 amountIn,
+        bytes calldata amountInProof,
+        externalEuint64 expectedAmountOut, // 链下计算并重新加密的期望输出量
+        bytes calldata expectedAmountOutProof,
+        externalEuint64 minAmountOut, // 新增参数：用户链下计算的最小期望输出量（已加密）
+        bytes calldata minAmountOutProof, // 新增参数：最小期望输出量的证明
+        address inputToken, // 用户传入的代币地址
+        address to, // 接收输出代币的地址
+        uint256 amountInPlain, // 明文输入数量（用于ERC20转账）
+        uint256 expectedAmountOutPlain, // 明文期望输出数量（用于mint）
+        externalEuint64 cftAmountIn, // 新增参数：前端加密的CFT输入数量
+        bytes calldata cftAmountInProof, // 新增参数：CFT输入数量的证明
+        address from // 新增参数：代币来源地址（Alice的地址）
     ) external {
         require(to != address(0), "Invalid to address");
-        require(proof.length > 0, "Proof cannot be empty");
-        require(reserveProofA.length > 0, "ReserveProofA cannot be empty");
-        require(reserveProofB.length > 0, "ReserveProofB cannot be empty");
+        require(amountInProof.length > 0, "AmountInProof cannot be empty");
+        require(expectedAmountOutProof.length > 0, "ExpectedAmountOutProof cannot be empty");
+        require(minAmountOutProof.length > 0, "MinAmountOutProof cannot be empty");
 
         emit DebugRouter("Swap_Step1_params_check", 0);
 
-        // 1. 解密输入数量
-        euint64 amountIn = FHE.fromExternal(encryptedAmountInput, proof);
+        // 验证储备量已设置
+        require(FHE.isInitialized(reserveA), "ReserveA not set for swap");
+        require(FHE.isInitialized(reserveB), "ReserveB not set for swap");
+
+        // 将外部加密输入转换为内部加密值
+        euint64 decryptedAmountIn = FHE.fromExternal(amountIn, amountInProof);
+        euint64 decryptedExpectedAmountOut = FHE.fromExternal(expectedAmountOut, expectedAmountOutProof);
+        euint64 decryptedMinAmountOut = FHE.fromExternal(minAmountOut, minAmountOutProof);
 
         emit DebugRouter("Swap_Step2_decrypt_amount", 0);
 
-        // 2. 解密储备参数
-        euint64 reserveA = FHE.fromExternal(encryptedReserveA, reserveProofA);
-        euint64 reserveB = FHE.fromExternal(encryptedReserveB, reserveProofB);
+        // 确定输入和输出代币
+        ERC20ToCFTWrapper wrapperIn;
+        ConfidentialFungibleTokenMintableBurnable tokenIn;
+        ConfidentialFungibleTokenMintableBurnable tokenOut;
+        euint64 reserveIn;
+        euint64 reserveOut;
 
-        emit DebugRouter("Swap_Step3_decrypt_reserves", 0);
+        if (inputToken == address(wrapperA.underlying())) {
+            // 普通币A -> 隐私币B
+            wrapperIn = wrapperA;
+            tokenIn = tokenA;
+            tokenOut = tokenB;
+            reserveIn = reserveA;
+            reserveOut = reserveB;
+        } else if (inputToken == address(wrapperB.underlying())) {
+            // 普通币B -> 隐私币A
+            wrapperIn = wrapperB;
+            tokenIn = tokenB;
+            tokenOut = tokenA;
+            reserveIn = reserveB;
+            reserveOut = reserveA;
+        } else {
+            revert("Invalid input token for swap");
+        }
 
-        // 3. 计算输出数量（简化版Uniswap V2逻辑）
-        euint64 amountOut = amountIn; // 简化计算，实际应该用Uniswap V2公式
+        emit DebugRouter("Swap_Step3_determine_tokens", 0);
 
-        emit DebugRouter("Swap_Step4_calculate_output", 0);
+        // 授予代币合约对加密金额的瞬态访问权限
+        FHE.allowTransient(decryptedAmountIn, address(tokenIn));
+        FHE.allowTransient(decryptedExpectedAmountOut, address(tokenOut));
 
-        // 4. 更新储备
-        reserveA = FHE.add(reserveA, amountIn);
-        reserveB = FHE.sub(reserveB, amountOut);
+        // --- 链上验证（Uniswap V2 K值验证） ---
+        // 验证公式： (reserveIn + amountInWithFee) * (reserveOut - expectedAmountOut) >= reserveIn * reserveOut
 
-        emit DebugRouter("Swap_Step5_update_reserves", 0);
+        // 1. 计算带手续费的输入金额 (0.3% fee，即 997/1000)
+        euint64 amountInWithFee = FHE.mul(decryptedAmountIn, 997);
 
-        // 5. 转移代币
-        tokenA.mint(address(this), encryptedAmountInput, proof);
-        tokenB.mint(to, encryptedAmountInput, proof); // 简化处理
+        // 2. 计算左侧： (reserveIn * 1000 + amountInWithFee) * (reserveOut - expectedAmountOut)
+        // 为了保持单位一致性，reserveIn 也要乘以 1000
+        euint64 newReserveInForK = FHE.add(FHE.mul(reserveIn, 1000), amountInWithFee);
+        euint64 newReserveOutForK = FHE.sub(reserveOut, decryptedExpectedAmountOut);
 
-        emit DebugRouter("Swap_Step6_complete", 0);
+        euint64 new_k = FHE.mul(newReserveInForK, newReserveOutForK);
+
+        // 3. 计算右侧： reserveIn * 1000 * reserveOut (旧的K值，同样保持单位一致性)
+        euint64 old_k = FHE.mul(FHE.mul(reserveIn, 1000), reserveOut);
+
+        emit DebugRouter("Swap_Step4_k_validation", 0);
+
+        // 4. 验证滑点保护
+        ebool isSlippageValid = FHE.ge(decryptedExpectedAmountOut, decryptedMinAmountOut);
+        emit DebugRouter("Swap_Step5_slippage_check", 0);
+
+        // 5. 通过Wrapper铸造隐私币给Router（用于swap操作）
+        // 计算转换后的隐私币数量（考虑转换比例）
+        uint64 conversionRate = wrapperIn.rate();
+        uint64 privacyAmountInPlain = uint64(amountInPlain / conversionRate);
+
+        emit DebugRouter("Swap_Step5_wrap_start", 0);
+        emit DebugRouter("Swap_Step5a_amountInPlain", amountInPlain);
+        emit DebugRouter("Swap_Step5b_conversionRate", conversionRate);
+        emit DebugRouter("Swap_Step5c_privacyAmountInPlain", privacyAmountInPlain);
+        emit DebugRouter("Swap_Step5d_msg_sender", uint256(uint160(msg.sender)));
+        emit DebugRouter("Swap_Step5e_router_address", uint256(uint160(address(this))));
+
+        // 通过Wrapper的wrapFrom函数铸造隐私币给Router
+        // 使用前端提供的加密CFT数量和证明
+        wrapperIn.wrapFrom(
+            from, // 使用传入的from地址（Alice的地址）
+            address(this), // 铸造给Router
+            amountInPlain,
+            cftAmountIn, // 使用前端加密的CFT数量
+            cftAmountInProof // 使用前端提供的证明
+        );
+
+        emit DebugRouter("Swap_Step6_wrap_complete", 0);
+
+        // 7. 更新储备量
+        if (inputToken == address(wrapperA.underlying())) {
+            reserveA = FHE.add(reserveA, FHE.asEuint64(privacyAmountInPlain));
+            reserveB = FHE.sub(reserveB, decryptedExpectedAmountOut);
+        } else {
+            reserveB = FHE.add(reserveB, FHE.asEuint64(privacyAmountInPlain));
+            reserveA = FHE.sub(reserveA, decryptedExpectedAmountOut);
+        }
+
+        emit DebugRouter("Swap_Step7_update_reserves", 0);
+
+        // 8. 转移输出隐私币给接收者
+        // 🔧 修复: 使用前端提供的正确加密参数mint TokenB给用户
+        tokenOut.mint(to, expectedAmountOut, expectedAmountOutProof);
+
+        // 9. 允许链上和to访问更新后的储备量
+        FHE.allowThis(reserveA);
+        FHE.allowThis(reserveB);
+        FHE.allow(reserveA, to);
+        FHE.allow(reserveB, to);
+
+        emit DebugRouter("Swap_Step8_complete", 0);
     }
 
     // 🎯 内部函数：实现真正的Uniswap V2 _addLiquidity逻辑

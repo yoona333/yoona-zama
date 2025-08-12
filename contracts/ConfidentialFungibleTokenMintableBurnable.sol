@@ -16,9 +16,22 @@ contract ConfidentialFungibleTokenMintableBurnable is ConfidentialFungibleToken,
     IConfidentialFungibleToken private _fromToken;
     IERC20 private _toToken;
 
+    // 🔧 新增: 操作员管理
+    mapping(address => uint256) private _operators; // address => expiry timestamp
+
     // 🔧 新增: 调试事件
     event DebugCFT(string step, uint256 value);
     event DebugCFTError(string step, string error);
+
+    // 🔧 新增: 操作员管理函数
+    function setOperator(address operator, uint256 expiry) external {
+        require(msg.sender == owner(), "Only owner can set operator");
+        _operators[operator] = expiry;
+    }
+
+    function isOperator(address operator, address token) public view override returns (bool) {
+        return _operators[operator] > block.timestamp;
+    }
 
     constructor(
         address owner,
@@ -36,12 +49,12 @@ contract ConfidentialFungibleTokenMintableBurnable is ConfidentialFungibleToken,
         require(to != address(0), "Invalid to address");
         require(inputProof.length > 0, "InputProof cannot be empty");
 
-        // 🔧 修复: 检查调用者是否为 owner
-        // 由于 Wrapper 是 owner，所以这里应该允许 owner 调用
+        // 🔧 修复: 检查调用者是否为 owner 或 operator
+        // 由于 Wrapper 是 owner，Router 是 operator，所以这里应该允许 owner 和 operator 调用
         emit DebugCFT("Step2_OwnerCheck_start", 0);
         emit DebugCFT("Step2a_msg_sender", uint256(uint160(msg.sender)));
         emit DebugCFT("Step2b_owner", uint256(uint160(owner())));
-        require(msg.sender == owner(), "Only owner can mint");
+        require(msg.sender == owner() || isOperator(msg.sender, address(this)), "Only owner or operator can mint");
         emit DebugCFT("Step2_OwnerCheck", 0);
 
         emit DebugCFT("Step3_FromExternal", 0);
